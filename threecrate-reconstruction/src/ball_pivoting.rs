@@ -386,6 +386,42 @@ impl BallPivotingReconstructor {
         true
     }
 
+    /// Sorted vertex triple used to detect duplicate faces regardless of winding.
+    fn face_key(triangle: [usize; 3]) -> [usize; 3] {
+        let mut key = triangle;
+        key.sort_unstable();
+        key
+    }
+
+    /// Order-independent key for an edge.
+    fn undirected_edge(a: usize, b: usize) -> (usize, usize) {
+        if a < b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Record a new face in the shared topology so neighbouring triangles can
+    /// reuse its vertices and edges without creating duplicate or non-manifold
+    /// faces.
+    fn record_triangle(
+        triangle: [usize; 3],
+        face_set: &mut HashSet<[usize; 3]>,
+        edge_uses: &mut HashMap<(usize, usize), usize>,
+        directed_edges: &mut HashSet<(usize, usize)>,
+    ) {
+        face_set.insert(Self::face_key(triangle));
+        for (a, b) in [
+            (triangle[0], triangle[1]),
+            (triangle[1], triangle[2]),
+            (triangle[2], triangle[0]),
+        ] {
+            *edge_uses.entry(Self::undirected_edge(a, b)).or_insert(0) += 1;
+            directed_edges.insert((a, b));
+        }
+    }
+
     /// Advanced ball pivoting with multi-scale and adaptive features
     fn advanced_ball_pivoting(
         &mut self,
@@ -394,6 +430,9 @@ impl BallPivotingReconstructor {
     ) -> Result<Vec<[usize; 3]>> {
         let mut all_triangles = Vec::new();
         let mut used_points = HashSet::new();
+        let mut face_set: HashSet<[usize; 3]> = HashSet::new();
+        let mut edge_uses: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut directed_edges: HashSet<(usize, usize)> = HashSet::new();
 
         // Process each radius scale
         for &radius in &self.adaptive_radii {
@@ -403,6 +442,7 @@ impl BallPivotingReconstructor {
 
             // Find seed triangle for this radius
             if let Some(seed) = self.find_seed_triangle(points, normals, radius, &used_points) {
+                Self::record_triangle(seed, &mut face_set, &mut edge_uses, &mut directed_edges);
                 triangles.push(seed);
                 used_points.insert(seed[0]);
                 used_points.insert(seed[1]);
@@ -428,10 +468,21 @@ impl BallPivotingReconstructor {
                     {
                         continue;
                     }
+                    let pivot_edge = Self::undirected_edge(edge.v1, edge.v2);
+                    if edge_uses.get(&pivot_edge).copied().unwrap_or(0) >= 2 {
+                        processed_edges.insert((edge.v1, edge.v2));
+                        continue;
+                    }
 
-                    if let Some(triangle) =
-                        self.try_ball_pivot(points, normals, edge, radius, &used_points)
-                    {
+                    if let Some(triangle) = self.try_ball_pivot(
+                        points,
+                        normals,
+                        edge,
+                        radius,
+                        &face_set,
+                        &edge_uses,
+                        &directed_edges,
+                    ) {
                         let quality = self.compute_triangle_quality(
                             &points[triangle[0]],
                             &points[triangle[1]],
@@ -439,6 +490,12 @@ impl BallPivotingReconstructor {
                         );
 
                         if self.is_triangle_acceptable(&quality, radius) {
+                            Self::record_triangle(
+                                triangle,
+                                &mut face_set,
+                                &mut edge_uses,
+                                &mut directed_edges,
+                            );
                             triangles.push(triangle);
                             used_points.insert(triangle[2]);
 
@@ -527,17 +584,17 @@ impl BallPivotingReconstructor {
         processed: &mut HashSet<(usize, usize)>,
     ) {
         let edges = [
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
+            ((triangle[0], triangle[1]), triangle[2]),
+            ((triangle[1], triangle[2]), triangle[0]),
+            ((triangle[2], triangle[0]), triangle[1]),
         ];
 
-        for &(v1, v2) in &edges {
+        for &((v1, v2), opposite) in &edges {
             if !processed.contains(&(v1, v2)) && !processed.contains(&(v2, v1)) {
                 let edge = PivotEdge {
                     v1,
                     v2,
-                    opposite_vertex: Some(triangle[2]),
+                    opposite_vertex: Some(opposite),
                 };
                 let priority = OrderedFloat(radius); // Simple priority based on radius
                 frontier.push(ProcessingItem {
@@ -550,13 +607,16 @@ impl BallPivotingReconstructor {
     }
 
     /// Try to pivot a ball around an edge to find a new triangle
+    #[allow(clippy::too_many_arguments)]
     fn try_ball_pivot(
         &self,
         points: &[Point3f],
         _normals: &[Point3f],
         edge: &PivotEdge,
         radius: f32,
-        used_points: &HashSet<usize>,
+        face_set: &HashSet<[usize; 3]>,
+        edge_uses: &HashMap<(usize, usize), usize>,
+        directed_edges: &HashSet<(usize, usize)>,
     ) -> Option<[usize; 3]> {
         let p1 = &points[edge.v1];
         let p2 = &points[edge.v2];
@@ -580,7 +640,7 @@ impl BallPivotingReconstructor {
         let mut best_quality = 0.0;
 
         for &candidate in &candidates {
-            if candidate == edge.v1 || candidate == edge.v2 || used_points.contains(&candidate) {
+            if candidate == edge.v1 || candidate == edge.v2 {
                 continue;
             }
 
@@ -589,12 +649,45 @@ impl BallPivotingReconstructor {
             let dist2 = (p3 - p2).magnitude();
 
             if dist1 <= radius && dist2 <= radius {
+                // Neighbouring faces must use the edge in the opposite
+                // direction, so build the new triangle as [v2, v1, candidate].
+                let triangle = [edge.v2, edge.v1, candidate];
+                if face_set.contains(&Self::face_key(triangle)) {
+                    continue;
+                }
+
+                // Never add a third face to an edge or reuse an edge with a
+                // conflicting winding.
+                let edge_a = Self::undirected_edge(edge.v1, candidate);
+                let edge_b = Self::undirected_edge(edge.v2, candidate);
+                let uses_a = edge_uses.get(&edge_a).copied().unwrap_or(0);
+                let uses_b = edge_uses.get(&edge_b).copied().unwrap_or(0);
+                if uses_a >= 2 || uses_b >= 2 {
+                    continue;
+                }
+                if (uses_a >= 1 && directed_edges.contains(&(edge.v1, candidate)))
+                    || (uses_b >= 1 && directed_edges.contains(&(candidate, edge.v2)))
+                {
+                    continue;
+                }
+
+                // The new vertex must lie on the far side of the edge from the
+                // existing face, otherwise the two triangles fold onto each
+                // other.
+                if let Some(opposite) = edge.opposite_vertex {
+                    let reference = edge_vec.cross(&(points[opposite] - p1));
+                    let candidate_side = edge_vec.cross(&(p3 - p1));
+                    if reference.dot(&candidate_side) >= 0.0 {
+                        continue;
+                    }
+                }
+
                 let quality = self.compute_triangle_quality(p1, p2, p3);
                 if self.is_triangle_acceptable(&quality, radius)
                     && quality.quality_score > best_quality
                 {
                     best_quality = quality.quality_score;
-                    best_candidate = Some([edge.v1, edge.v2, candidate]);
+                    best_candidate = Some(triangle);
                 }
             }
         }
@@ -1018,6 +1111,56 @@ mod tests {
                 // Algorithm might fail - that's acceptable for testing
             }
         }
+    }
+
+    #[test]
+    fn test_ball_pivoting_sphere_is_closed() {
+        use threecrate_core::analyze_mesh;
+
+        let n = 1500usize;
+        let radius = 1.0f32;
+        let points: Vec<Point3f> = (0..n)
+            .map(|index| {
+                let i = index as f32 + 0.5;
+                let phi = (1.0 - 2.0 * i / n as f32).acos();
+                let theta = std::f32::consts::PI * (1.0 + 5.0f32.sqrt()) * i;
+                Point3f::new(
+                    radius * theta.cos() * phi.sin(),
+                    radius * theta.sin() * phi.sin(),
+                    radius * phi.cos(),
+                )
+            })
+            .collect();
+        let cloud = PointCloud::from_points(points);
+
+        let mesh = ball_pivoting_reconstruction(&cloud, 0.18).expect("reconstruction succeeds");
+        let report = analyze_mesh(&mesh);
+
+        assert!(
+            report.faces > 2000,
+            "expected the whole sphere to be triangulated, got {} faces",
+            report.faces
+        );
+        assert!(
+            report.boundary_edges * 10 < report.edges,
+            "expected almost every edge to be shared, got {} open edges out of {} (faces {})",
+            report.boundary_edges,
+            report.edges,
+            report.faces
+        );
+        assert_eq!(
+            report.non_manifold_edges, 0,
+            "expected at most two faces per edge"
+        );
+        assert_eq!(
+            report.inconsistent_edges, 0,
+            "expected neighbouring faces to have consistent winding"
+        );
+        assert_eq!(
+            report.components.len(),
+            1,
+            "mesh should be one connected piece"
+        );
     }
 
     #[test]
